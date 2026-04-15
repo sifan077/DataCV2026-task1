@@ -1,7 +1,8 @@
-﻿import argparse
+import argparse
 import base64
 import concurrent.futures
 import csv
+import logging
 import mimetypes
 import os
 import re
@@ -9,6 +10,17 @@ import sys
 import threading
 import time
 from typing import Iterable
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stderr),
+        logging.FileHandler("main.log", mode="a", encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are a vision expert who performs objective qualitative judgments.
 Core principles:
@@ -30,7 +42,7 @@ Additional constraints for <reasons>:
 """
 
 ANSWER_RE = re.compile(r"<answer>\s*([01])\s*</answer>", re.IGNORECASE)
-DEFAULT_BASE_URL = os.getenv("OPENAI_BASE_URL", "")
+DEFAULT_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://free.codex.dog/v1")
 DEFAULT_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 DEFAULT_OUTPUT = "submission.csv"
 SMOKE_ROWS = 3
@@ -196,13 +208,13 @@ def main() -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="OpenAI-compatible base URL")
     parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--max-output-tokens", type=int, default=1024)
+    parser.add_argument("--max-output-tokens", type=int, default=10)
     parser.add_argument("--start", type=int, default=0, help="Row offset for resuming")
     parser.add_argument("--limit", type=int, default=None, help="Max rows to process")
     parser.add_argument("--sleep", type=float, default=0.01, help="Seconds to sleep between requests")
     parser.add_argument("--fail-on-error", action="store_true", help="Abort on the first API error")
     parser.add_argument("--smoke", action="store_true", help="Run a small smoke test (first 3 rows)")
-    parser.add_argument("--workers", type=int, default=8, help="Number of concurrent requests")
+    parser.add_argument("--workers", type=int, default=2, help="Number of concurrent requests")
     parser.add_argument("--save-every", type=float, default=30.0, help="Seconds between periodic saves (0 to disable)")
     parser.add_argument("--resume", action="store_true", help="Resume from existing output file")
     args = parser.parse_args()
@@ -212,16 +224,16 @@ def main() -> int:
             args.limit = SMOKE_ROWS
         if args.output == DEFAULT_OUTPUT:
             args.output = "submission_smoke.csv"
-        print(f"Smoke test mode: processing {args.limit} rows -> {args.output}", file=sys.stderr)
+        logger.info(f"Smoke test mode: processing {args.limit} rows -> {args.output}")
 
     if not os.getenv("OPENAI_API_KEY"):
-        print("Missing OPENAI_API_KEY environment variable.", file=sys.stderr)
+        logger.error("Missing OPENAI_API_KEY environment variable.")
         return 2
 
     try:
         from openai import OpenAI
     except Exception as exc:  # pragma: no cover - env-specific
-        print(f"Failed to import OpenAI SDK: {exc}", file=sys.stderr)
+        logger.error(f"Failed to import OpenAI SDK: {exc}")
         return 2
 
     workers = max(1, args.workers)
@@ -241,7 +253,7 @@ def main() -> int:
     processed = 0
 
     if total_to_process == 0:
-        print("No remaining rows to process.")
+        logger.info("No remaining rows to process.")
         if preds:
             save_predictions(args.output, preds)
         return 0
@@ -272,13 +284,19 @@ def main() -> int:
         image_path = row.get("image_path")
         prompt = row.get("prompt", "")
 
+        logger.debug(f"Processing row {index}: image={image_path}")
+
         if not image_path:
+            logger.warning(f"Row {index}: no image_path, returning default answer 0")
             return index, "0", None
 
         image_url = encode_image_data_url(image_path)
         user_text = build_user_text(prompt)
 
+        logger.debug(f"Row {index}: prompt length={len(prompt)}, user_text length={len(user_text)}")
+
         try:
+            logger.debug(f"Row {index}: sending API request...")
             response = get_client().chat.completions.create(
                 model=args.model,
                 messages=[
@@ -295,11 +313,15 @@ def main() -> int:
                 temperature=args.temperature,
                 max_tokens=args.max_output_tokens,
             )
+            logger.debug(f"Row {index}: API response received")
             message = response.choices[0].message
             text = message.content if isinstance(message.content, str) else ""
+            logger.debug(f"Row {index}: response text length={len(text)}")
             answer = extract_answer(text)
+            logger.info(f"Row {index}: extracted answer={answer}")
             error = None
         except Exception as exc:
+            logger.error(f"Row {index}: API error: {exc}", exc_info=True)
             answer = "0"
             error = exc
 
@@ -315,7 +337,7 @@ def main() -> int:
         for future in concurrent.futures.as_completed(futures):
             index, answer, error = future.result()
             if error is not None:
-                print(f"Row {index}: API error: {error}", file=sys.stderr)
+                logger.error(f"Row {index}: API error: {error}")
                 if args.fail_on_error:
                     for pending in futures:
                         pending.cancel()
@@ -324,13 +346,14 @@ def main() -> int:
 
             with preds_lock:
                 preds[index] = answer
+                logger.debug(f"Saved answer for row {index}: {answer}")
 
             processed += 1
             render_progress(processed, total_to_process)
             maybe_save()
 
     except KeyboardInterrupt:
-        print("\nInterrupted. Saving partial results...", file=sys.stderr)
+        logger.warning("Interrupted by user. Saving partial results...")
         executor.shutdown(wait=False, cancel_futures=True)
         maybe_save(force=True)
         return 130
@@ -339,7 +362,7 @@ def main() -> int:
 
     sys.stderr.write("\n")
     save_predictions(args.output, preds)
-    print(f"Wrote {len(preds)} rows to {args.output}.")
+    logger.info(f"Wrote {len(preds)} rows to {args.output}.")
     return 0
 
 if __name__ == "__main__":
